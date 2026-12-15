@@ -6,9 +6,10 @@
   "threshold_source": "validation_macro_f1",
   "conf": 0.23,
   "imgsz": 640,
+  "live_imgsz": 320,
   "rect": false,
   "augment": false,
-  "max_det": 300,
+  "max_det": 10,
   "classes": [
     "helmet",
     "nohelmet"
