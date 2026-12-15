@@ -60,12 +60,6 @@ except (FileNotFoundError, KeyError, ValueError, TypeError) as error:
     st.error(f"Siapkan best.pt dan config.json di folder yang sama dengan app.py. {error}")
     st.stop()
 
-st.caption(
-    f"YOLO26m · {size} px · helmet ≥ {HELMET_CONFIDENCE:.2f} · "
-    f"nohelmet ≥ {NOHELMET_CONFIDENCE:.2f}"
-)
-
-
 def detect_boxes(image):
     with prediction_lock:
         result = model.predict(
