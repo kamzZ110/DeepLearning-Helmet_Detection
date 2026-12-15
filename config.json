@@ -1,8 +1,8 @@
 {
   "model": "YOLO26m",
   "weights": "best.pt",
-  "sha256": "c41bbb3043a81ec037abf866506b7d57e407c42a514477b609220cd0bda99024",
-  "source_checkpoint": "/content/drive/MyDrive/IS794_runs/20261211-121918-15c10e/YOLO26m/Main_YOLO26m_Up/weights/best.pt",
+  "sha256": "7596e7954fa6f91a37741c46c93dbc61cab6a0bf9d0d4d73ab43410b221549a7",
+  "source_checkpoint": "/content/runs/detect/Helmet_Detection/Main_YOLO26m/weights/best.pt",
   "threshold_source": "validation_macro_f1",
   "conf": 0.23,
   "imgsz": 640,
@@ -13,7 +13,7 @@
     "helmet",
     "nohelmet"
   ],
-  "ultralytics": "8.4.226",
+  "ultralytics": "8.4.239",
   "dataset": "HelmetDetection v11",
   "seed": 42
 }
