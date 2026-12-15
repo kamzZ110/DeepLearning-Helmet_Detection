@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 from ultralytics import YOLO
 
-# 1 thread untuk PyTorch agar core CPU lain bebas melayani WebRTC (FPS jauh lebih tinggi)
+# 1 thread untuk PyTorch agar core CPU lain bebas melayani WebRTC (FPS lebih tinggi)
 torch.set_num_threads(1)
 cv2.setNumThreads(1)
 
@@ -560,46 +560,48 @@ def track_boxes_optical_flow(prev_gray, curr_gray, boxes, img_w, img_h):
     """Menggeser kotak mengikuti gerakan kepala secara real-time di antara frame YOLO."""
     if not boxes or prev_gray is None or curr_gray is None:
         return boxes
-    scale_x = FLOW_W / float(img_w)
-    scale_y = FLOW_H / float(img_h)
-    tracked = []
-    for label, score, x1, y1, x2, y2 in boxes:
-        sx1, sy1 = x1 * scale_x, y1 * scale_y
-        sx2, sy2 = x2 * scale_x, y2 * scale_y
-        bw, bh = sx2 - sx1, sy2 - sy1
-        if bw < 6 or bh < 6:
+    try:
+        scale_x = FLOW_W / float(img_w)
+        scale_y = FLOW_H / float(img_h)
+        tracked = []
+        for label, score, x1, y1, x2, y2 in boxes:
+            sx1, sy1 = x1 * scale_x, y1 * scale_y
+            sx2, sy2 = x2 * scale_x, y2 * scale_y
+            bw, bh = sx2 - sx1, sy2 - sy1
+            if bw < 6 or bh < 6:
+                tracked.append((label, score, x1, y1, x2, y2))
+                continue
+
+            xs = np.linspace(sx1 + 0.25 * bw, sx2 - 0.25 * bw, 3)
+            ys = np.linspace(sy1 + 0.25 * bh, sy2 - 0.25 * bh, 3)
+            pts = np.array([[x, y] for y in ys for x in xs], dtype=np.float32).reshape(-1, 1, 2)
+
+            next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+                prev_gray,
+                curr_gray,
+                pts,
+                None,
+                winSize=(15, 15),
+                maxLevel=2,
+                criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
+            )
+            if next_pts is not None and status is not None:
+                mask = status.ravel() == 1
+                if np.count_nonzero(mask) >= 3:
+                    deltas = (next_pts[mask] - pts[mask]).reshape(-1, 2)
+                    dx = float(np.median(deltas[:, 0])) / scale_x
+                    dy = float(np.median(deltas[:, 1])) / scale_y
+                    if abs(dx) < img_w * 0.25 and abs(dy) < img_h * 0.25:
+                        nx1 = int(np.clip(x1 + dx, 0, img_w - 1))
+                        ny1 = int(np.clip(y1 + dy, 0, img_h - 1))
+                        nx2 = int(np.clip(x2 + dx, 0, img_w - 1))
+                        ny2 = int(np.clip(y2 + dy, 0, img_h - 1))
+                        tracked.append((label, score, nx1, ny1, nx2, ny2))
+                        continue
             tracked.append((label, score, x1, y1, x2, y2))
-            continue
-
-        xs = np.linspace(sx1 + 0.25 * bw, sx2 - 0.25 * bw, 3)
-        ys = np.linspace(sy1 + 0.25 * bh, sy2 - 0.25 * bh, 3)
-        pts = np.array([[x, y] for y in ys for x in xs], dtype=np.float32).reshape(-1, 1, 2)
-
-        next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
-            prev_gray,
-            curr_gray,
-            pts,
-            None,
-            winSize=(15, 15),
-            maxLevel=2,
-            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
-        )
-        if next_pts is not None and status is not None:
-            good_old = pts[status.ravel() == 1]
-            good_new = next_pts[status.ravel() == 1]
-            if len(good_new) >= 3:
-                deltas = good_new - good_old
-                dx = float(np.median(deltas[:, 0])) / scale_x
-                dy = float(np.median(deltas[:, 1])) / scale_y
-                if abs(dx) < img_w * 0.25 and abs(dy) < img_h * 0.25:
-                    nx1 = int(np.clip(x1 + dx, 0, img_w - 1))
-                    ny1 = int(np.clip(y1 + dy, 0, img_h - 1))
-                    nx2 = int(np.clip(x2 + dx, 0, img_w - 1))
-                    ny2 = int(np.clip(y2 + dy, 0, img_h - 1))
-                    tracked.append((label, score, nx1, ny1, nx2, ny2))
-                    continue
-        tracked.append((label, score, x1, y1, x2, y2))
-    return tracked
+        return tracked
+    except Exception:
+        return boxes
 
 
 class LiveInferenceWorker:
@@ -630,7 +632,6 @@ class LiveInferenceWorker:
                 self._boxes = boxes
                 self._latency_ms = lat_ms
                 self._version += 1
-            # Beri ruang CPU singkat agar WebRTC video encoder tidak tersendat
             time.sleep(0.03)
 
     def submit_and_get(self, frame_bgr):
@@ -799,7 +800,6 @@ col_stage, col_telemetry = st.columns([2.05, 1], gap="large")
 
 if mode == "Webcam Live":
     cam_w, cam_h = (640, 480) if adaptive_res else (480, 360)
-    cam_fps = 30 if adaptive_res else 24
     res_label = f"{cam_w}×{cam_h} Adaptif" if adaptive_res else f"{cam_w}×{cam_h} Ringan"
     mirror_label = "Mirror" if mirror_preview else "Normal"
 
@@ -812,7 +812,7 @@ if mode == "Webcam Live":
                         <span class="pulse-dot-red"></span>
                         LIVE WEBCAM
                     </span>
-                    <span class="feed-meta-text">{res_label} · {mirror_label} · {cam_fps} FPS</span>
+                    <span class="feed-meta-text">{res_label} · {mirror_label} · Unlimited FPS</span>
                 </div>
             </div>
             """,
@@ -909,7 +909,7 @@ if mode == "Webcam Live":
                 "video": {
                     "width": {"ideal": cam_w},
                     "height": {"ideal": cam_h},
-                    "frameRate": {"ideal": cam_fps, "max": 30},
+                    "frameRate": {"ideal": 60},  # Tanpa batas max (unlimited sesuai kemampuan kamera)
                 },
             },
             video_frame_callback=annotate_frame,
