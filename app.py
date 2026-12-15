@@ -11,8 +11,10 @@ from PIL import Image, ImageOps
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 from ultralytics import YOLO
 
+# shortcut: threshold helmet masih uji webcam, kalibrasi ulang setelah tersedia foto berlabel.
 HELMET_CONFIDENCE = 0.75
 NOHELMET_CONFIDENCE = 0.23
+SKIP_FRAMES = 3  # Proses AI tiap 3 frame sekali agar kamera mulus di CPU
 
 # Warna format BGR: hijau untuk helmet, merah untuk nohelmet
 CLASS_COLORS = {
@@ -59,7 +61,7 @@ st.caption(
 )
 
 
-def detect(image):
+def detect_boxes(image):
     with prediction_lock:
         result = model.predict(
             image, conf=NOHELMET_CONFIDENCE, imgsz=size, verbose=False, **options
@@ -68,24 +70,23 @@ def detect(image):
     keep = (scores >= NOHELMET_CONFIDENCE) & (
         (result.boxes.cls != helmet_class) | (scores >= HELMET_CONFIDENCE)
     )
-    return result[keep]
-
-
-def draw_detections(image_bgr, result):
-    annotated = image_bgr.copy()
-    for box in result.boxes:
+    filtered = result[keep]
+    boxes_data = []
+    for box in filtered.boxes:
         cls_id = int(box.cls[0])
         score = float(box.conf[0])
-        label_name = names[cls_id]
-        color = CLASS_COLORS.get(label_name, (255, 255, 255))
-
         x1, y1, x2, y2 = map(int, box.xyxy[0])
+        boxes_data.append((names[cls_id], score, x1, y1, x2, y2))
+    return boxes_data
+
+
+def draw_boxes(image_bgr, boxes_data):
+    annotated = image_bgr.copy()
+    for label_name, score, x1, y1, x2, y2 in boxes_data:
+        color = CLASS_COLORS.get(label_name, (255, 255, 255))
         label_text = f"{label_name} {score:.2f}"
 
-        # Gambar kotak deteksi
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-
-        # Gambar background label agar tulisan jelas terbaca
         (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         text_y1 = max(y1 - th - 8, 0)
         cv2.rectangle(annotated, (x1, text_y1), (x1 + tw + 6, text_y1 + th + 8), color, -1)
@@ -117,10 +118,16 @@ if mode == "Webcam live":
             st.stop()
         ice_servers.append({key: turn[key] for key in required})
 
+    stream_state = {"frame_idx": 0, "last_boxes": []}
+
     def annotate_frame(frame):
         mirrored = frame.to_ndarray(format="bgr24")[:, ::-1].copy()
-        result = detect(mirrored)
-        annotated = draw_detections(mirrored, result)
+        stream_state["frame_idx"] += 1
+
+        if stream_state["frame_idx"] % SKIP_FRAMES == 1:
+            stream_state["last_boxes"] = detect_boxes(mirrored)
+
+        annotated = draw_boxes(mirrored, stream_state["last_boxes"])
         output = av.VideoFrame.from_ndarray(annotated, format="bgr24")
         if frame.time_base is not None:
             output.pts, output.time_base = frame.pts, frame.time_base
@@ -132,8 +139,11 @@ if mode == "Webcam live":
         rtc_configuration={"iceServers": ice_servers},
         media_stream_constraints={
             "audio": False,
-            "video": {"width": {"ideal": 1280}, "height": {"ideal": 720},
-                      "frameRate": {"ideal": 10, "max": 15}},
+            "video": {
+                "width": {"ideal": 640},
+                "height": {"ideal": 480},
+                "frameRate": {"ideal": 15, "max": 20},
+            },
         },
         video_frame_callback=annotate_frame,
         async_processing=True,
@@ -150,9 +160,9 @@ else:
         st.stop()
 
     with st.spinner("Mendeteksi helm..."):
-        result = detect(image)
+        boxes_data = detect_boxes(image)
         image_bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
-        annotated_bgr = draw_detections(image_bgr, result)
+        annotated_bgr = draw_boxes(image_bgr, boxes_data)
     st.image(annotated_bgr, channels="BGR", caption="Hasil deteksi")
-    if not len(result.boxes):
+    if not boxes_data:
         st.info("Belum ada deteksi yang melewati threshold kelasnya.")
