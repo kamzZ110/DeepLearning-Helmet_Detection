@@ -23,7 +23,7 @@ cv2.setNumThreads(1)
 HELMET_CONFIDENCE = 0.75
 NOHELMET_CONFIDENCE = 0.35
 MAX_BOXES_DRAW = 5
-LIVE_IMGSZ = 416  # Lebih ringan untuk live webcam di CPU; Unggah Foto tetap 640
+DEFAULT_LIVE_IMGSZ = 320  # Lebih cepat di CPU agar kotak tidak ketinggalan; Unggah Foto tetap 640
 
 # Palet bounding box format BGR (hijau untuk helmet, merah untuk nohelmet)
 CLASS_BOX_STYLES = {
@@ -478,6 +478,7 @@ try:
     size = int(config["imgsz"])
     if size != 640:
         raise ValueError("Gunakan paket YOLO26m dengan ukuran inferensi 640.")
+    live_size = int(config.get("live_imgsz", DEFAULT_LIVE_IMGSZ))
     options = {key: config[key] for key in ("rect", "augment", "max_det")}
     model, prediction_lock = load_model(
         str(weights), weights.stat().st_mtime_ns, config["sha256"]
@@ -491,12 +492,17 @@ except (FileNotFoundError, KeyError, ValueError, TypeError) as error:
     st.stop()
 
 
-def detect_boxes(image, imgsz=None):
+def detect_boxes(image, imgsz=None, live=False):
     target_size = imgsz if imgsz is not None else size
+    predict_opts = dict(options)
+    if live:
+        predict_opts["augment"] = False
+        predict_opts["max_det"] = min(int(predict_opts.get("max_det", 10)), 10)
+
     t0 = time.perf_counter()
     with prediction_lock, torch.inference_mode():
         result = model.predict(
-            image, conf=NOHELMET_CONFIDENCE, imgsz=target_size, verbose=False, **options
+            image, conf=NOHELMET_CONFIDENCE, imgsz=target_size, verbose=False, **predict_opts
         )[0]
     latency_ms = (time.perf_counter() - t0) * 1000.0
     scores = result.boxes.conf
@@ -567,7 +573,8 @@ def draw_boxes(image_bgr, boxes_data, copy_frame=True, draw_fill=True):
 class LiveInferenceWorker:
     """Menjalankan deteksi YOLO di background thread agar FPS kamera tidak pernah drop."""
 
-    def __init__(self):
+    def __init__(self, target_imgsz):
+        self._imgsz = target_imgsz
         self._lock = Lock()
         self._event = Event()
         self._pending_frame = None
@@ -585,7 +592,7 @@ class LiveInferenceWorker:
                 self._pending_frame = None
             if frame is None:
                 continue
-            boxes, lat_ms = detect_boxes(frame, imgsz=LIVE_IMGSZ)
+            boxes, lat_ms = detect_boxes(frame, imgsz=self._imgsz, live=True)
             with self._lock:
                 self._boxes = boxes
                 self._latency_ms = lat_ms
@@ -601,6 +608,25 @@ class LiveInferenceWorker:
         with self._lock:
             self._boxes = []
             self._latency_ms = 0.0
+
+
+def smooth_boxes(prev_boxes, target_boxes, alpha=0.55):
+    """Menghaluskan perpindahan koordinat kotak (EMA) agar tidak loncat/patah-patah."""
+    if not target_boxes:
+        return []
+    if len(prev_boxes) != len(target_boxes):
+        return target_boxes
+    smoothed = []
+    for p, t in zip(prev_boxes, target_boxes):
+        if p[0] != t[0]:
+            smoothed.append(t)
+        else:
+            x1 = int(p[2] + alpha * (t[2] - p[2]))
+            y1 = int(p[3] + alpha * (t[3] - p[3]))
+            x2 = int(p[4] + alpha * (t[4] - p[4]))
+            y2 = int(p[5] + alpha * (t[5] - p[5]))
+            smoothed.append((t[0], t[1], x1, y1, x2, y2))
+    return smoothed
 
 
 def render_telemetry_html(boxes_data, latency_ms, is_active):
@@ -686,7 +712,7 @@ if "live_telemetry" not in st.session_state:
 live_telemetry = st.session_state["live_telemetry"]
 
 if "live_worker" not in st.session_state:
-    st.session_state["live_worker"] = LiveInferenceWorker()
+    st.session_state["live_worker"] = LiveInferenceWorker(live_size)
 live_worker = st.session_state["live_worker"]
 
 # --- SIDEBAR ---
@@ -788,7 +814,7 @@ if mode == "Webcam Live":
                 st.stop()
             ice_servers.append({key: turn[key] for key in required})
 
-        frame_state = {"prev_time": 0.0, "fps": 0.0}
+        frame_state = {"prev_time": 0.0, "fps": 0.0, "smooth_boxes": []}
         with live_telemetry["lock"]:
             live_telemetry["mirror"] = mirror_preview
 
@@ -800,6 +826,7 @@ if mode == "Webcam Live":
 
             if was_idle:
                 live_worker.clear_boxes()
+                frame_state["smooth_boxes"] = []
 
             if do_mirror:
                 img = cv2.flip(img, 1)
@@ -818,7 +845,10 @@ if mode == "Webcam Live":
 
             # Kirim frame ke background thread tanpa menahan pipeline video
             boxes, lat_ms = live_worker.submit_and_get(img)
-            annotated = draw_boxes(img, boxes, copy_frame=False, draw_fill=False)
+            frame_state["smooth_boxes"] = smooth_boxes(frame_state["smooth_boxes"], boxes)
+            annotated = draw_boxes(
+                img, frame_state["smooth_boxes"], copy_frame=False, draw_fill=False
+            )
 
             with live_telemetry["lock"]:
                 live_telemetry["boxes"] = boxes
