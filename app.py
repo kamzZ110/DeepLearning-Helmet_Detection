@@ -15,15 +15,16 @@ from PIL import Image, ImageOps
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 from ultralytics import YOLO
 
-# Optimasi CPU container (mencegah thread contention antara PyTorch & OpenCV)
-torch.set_num_threads(2)
+# 1 thread untuk PyTorch agar core CPU lain bebas melayani WebRTC (FPS jauh lebih tinggi)
+torch.set_num_threads(1)
 cv2.setNumThreads(1)
 
 # shortcut: threshold helmet masih uji webcam, kalibrasi ulang setelah tersedia foto berlabel.
 HELMET_CONFIDENCE = 0.75
 NOHELMET_CONFIDENCE = 0.35
 MAX_BOXES_DRAW = 5
-DEFAULT_LIVE_IMGSZ = 320  # Lebih cepat di CPU agar kotak tidak ketinggalan; Unggah Foto tetap 640
+DEFAULT_LIVE_IMGSZ = 256  # Cepat di CPU untuk live webcam; Unggah Foto tetap 640
+FLOW_W, FLOW_H = 160, 120  # Resolusi mini untuk Optical Flow (< 1 ms/frame)
 
 # Palet bounding box format BGR (hijau untuk helmet, merah untuk nohelmet)
 CLASS_BOX_STYLES = {
@@ -88,7 +89,6 @@ def inject_custom_css():
             color: var(--text-primary) !important;
         }
 
-        /* Sembunyikan chrome bawaan Streamlit agar fokus ke dashboard */
         header[data-testid="stHeader"] {
             background: transparent !important;
             height: 0.5rem !important;
@@ -98,7 +98,6 @@ def inject_custom_css():
             height: 0 !important;
         }
 
-        /* Layout kontainer utama */
         .block-container {
             padding-top: 1.4rem !important;
             padding-bottom: 1.5rem !important;
@@ -107,7 +106,6 @@ def inject_custom_css():
             max-width: 100% !important;
         }
 
-        /* Sidebar */
         section[data-testid="stSidebar"] {
             background-color: var(--bg-sidebar) !important;
             border-right: 1px solid var(--border-subtle) !important;
@@ -133,7 +131,6 @@ def inject_custom_css():
             height: 18px;
         }
 
-        /* Mode Switcher (st.radio horizontal diubah jadi segmented pill) */
         section[data-testid="stSidebar"] div[role="radiogroup"] {
             display: flex !important;
             flex-direction: row !important;
@@ -171,7 +168,6 @@ def inject_custom_css():
             color: #FFFFFF !important;
         }
 
-        /* Toggle di Sidebar (label kiri, switch kanan) */
         section[data-testid="stSidebar"] [data-testid="stCheckbox"] label {
             display: flex !important;
             flex-direction: row-reverse !important;
@@ -186,7 +182,6 @@ def inject_custom_css():
             margin: 0 !important;
         }
 
-        /* Status pill di Sidebar */
         .sidebar-status-pill {
             display: flex;
             align-items: center;
@@ -215,7 +210,6 @@ def inject_custom_css():
             100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
         }
 
-        /* Top Header Bar */
         .top-header-bar {
             display: flex;
             justify-content: space-between;
@@ -252,7 +246,6 @@ def inject_custom_css():
             letter-spacing: -0.02em;
         }
 
-        /* Container Logo Pojok Kanan Atas */
         .logos-pill {
             display: inline-flex;
             align-items: center;
@@ -280,7 +273,6 @@ def inject_custom_css():
             background: #D4D4D8;
         }
 
-        /* Card Stage Kamera & Upload */
         .stage-card-header {
             display: flex;
             justify-content: space-between;
@@ -322,7 +314,6 @@ def inject_custom_css():
             color: var(--text-secondary);
         }
 
-        /* HUD Bar bawah video */
         .camera-hud-bar {
             display: flex;
             justify-content: space-between;
@@ -347,7 +338,6 @@ def inject_custom_css():
             color: var(--red-soft);
         }
 
-        /* Styling tombol Streamlit agar selaras hitam-abu-merah */
         div.stButton > button, div.stDownloadButton > button {
             background-color: #1C1C21 !important;
             color: #F4F4F5 !important;
@@ -369,14 +359,12 @@ def inject_custom_css():
             color: #FFFFFF !important;
         }
 
-        /* File uploader dark styling */
         [data-testid="stFileUploaderDropzone"] {
             background-color: #141417 !important;
             border: 1px dashed #3F3F46 !important;
             border-radius: 14px !important;
         }
 
-        /* Panel Telemetri Kanan */
         .telemetry-alert {
             border-radius: 14px;
             padding: 14px 16px;
@@ -423,7 +411,6 @@ def inject_custom_css():
         .telemetry-alert.danger .alert-subtext { color: #FECACA; }
         .telemetry-alert.safe .alert-subtext { color: #DCFCE7; }
 
-        /* KPI Grid */
         .kpi-grid {
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -537,7 +524,6 @@ def draw_boxes(image_bgr, boxes_data, copy_frame=True, draw_fill=True):
         cx1, cy1 = max(0, x1), max(0, y1)
         cx2, cy2 = min(w, x2), min(h, y2)
 
-        # Fill semi-transparan hanya untuk foto statis agar live webcam tetap ringan
         if draw_fill and cx2 > cx1 and cy2 > cy1:
             roi = annotated[cy1:cy2, cx1:cx2]
             tint = np.full_like(roi, style["fill"], dtype=np.uint8)
@@ -570,8 +556,54 @@ def draw_boxes(image_bgr, boxes_data, copy_frame=True, draw_fill=True):
     return annotated
 
 
+def track_boxes_optical_flow(prev_gray, curr_gray, boxes, img_w, img_h):
+    """Menggeser kotak mengikuti gerakan kepala secara real-time di antara frame YOLO."""
+    if not boxes or prev_gray is None or curr_gray is None:
+        return boxes
+    scale_x = FLOW_W / float(img_w)
+    scale_y = FLOW_H / float(img_h)
+    tracked = []
+    for label, score, x1, y1, x2, y2 in boxes:
+        sx1, sy1 = x1 * scale_x, y1 * scale_y
+        sx2, sy2 = x2 * scale_x, y2 * scale_y
+        bw, bh = sx2 - sx1, sy2 - sy1
+        if bw < 6 or bh < 6:
+            tracked.append((label, score, x1, y1, x2, y2))
+            continue
+
+        xs = np.linspace(sx1 + 0.25 * bw, sx2 - 0.25 * bw, 3)
+        ys = np.linspace(sy1 + 0.25 * bh, sy2 - 0.25 * bh, 3)
+        pts = np.array([[x, y] for y in ys for x in xs], dtype=np.float32).reshape(-1, 1, 2)
+
+        next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray,
+            curr_gray,
+            pts,
+            None,
+            winSize=(15, 15),
+            maxLevel=2,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
+        )
+        if next_pts is not None and status is not None:
+            good_old = pts[status.ravel() == 1]
+            good_new = next_pts[status.ravel() == 1]
+            if len(good_new) >= 3:
+                deltas = good_new - good_old
+                dx = float(np.median(deltas[:, 0])) / scale_x
+                dy = float(np.median(deltas[:, 1])) / scale_y
+                if abs(dx) < img_w * 0.25 and abs(dy) < img_h * 0.25:
+                    nx1 = int(np.clip(x1 + dx, 0, img_w - 1))
+                    ny1 = int(np.clip(y1 + dy, 0, img_h - 1))
+                    nx2 = int(np.clip(x2 + dx, 0, img_w - 1))
+                    ny2 = int(np.clip(y2 + dy, 0, img_h - 1))
+                    tracked.append((label, score, nx1, ny1, nx2, ny2))
+                    continue
+        tracked.append((label, score, x1, y1, x2, y2))
+    return tracked
+
+
 class LiveInferenceWorker:
-    """Menjalankan deteksi YOLO di background thread agar FPS kamera tidak pernah drop."""
+    """Menjalankan deteksi YOLO di background thread agar FPS kamera tetap tinggi."""
 
     def __init__(self, target_imgsz):
         self._imgsz = target_imgsz
@@ -580,6 +612,7 @@ class LiveInferenceWorker:
         self._pending_frame = None
         self._boxes = []
         self._latency_ms = 0.0
+        self._version = 0
         self._thread = Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -596,37 +629,22 @@ class LiveInferenceWorker:
             with self._lock:
                 self._boxes = boxes
                 self._latency_ms = lat_ms
+                self._version += 1
+            # Beri ruang CPU singkat agar WebRTC video encoder tidak tersendat
+            time.sleep(0.03)
 
     def submit_and_get(self, frame_bgr):
         with self._lock:
             if self._pending_frame is None:
                 self._pending_frame = frame_bgr.copy()
                 self._event.set()
-            return list(self._boxes), self._latency_ms
+            return list(self._boxes), self._latency_ms, self._version
 
     def clear_boxes(self):
         with self._lock:
             self._boxes = []
             self._latency_ms = 0.0
-
-
-def smooth_boxes(prev_boxes, target_boxes, alpha=0.55):
-    """Menghaluskan perpindahan koordinat kotak (EMA) agar tidak loncat/patah-patah."""
-    if not target_boxes:
-        return []
-    if len(prev_boxes) != len(target_boxes):
-        return target_boxes
-    smoothed = []
-    for p, t in zip(prev_boxes, target_boxes):
-        if p[0] != t[0]:
-            smoothed.append(t)
-        else:
-            x1 = int(p[2] + alpha * (t[2] - p[2]))
-            y1 = int(p[3] + alpha * (t[3] - p[3]))
-            x2 = int(p[4] + alpha * (t[4] - p[4]))
-            y2 = int(p[5] + alpha * (t[5] - p[5]))
-            smoothed.append((t[0], t[1], x1, y1, x2, y2))
-    return smoothed
+            self._version += 1
 
 
 def render_telemetry_html(boxes_data, latency_ms, is_active):
@@ -698,7 +716,6 @@ def bgr_to_png_bytes(image_bgr):
     return buffer.getvalue()
 
 
-# Shared thread-safe telemetry & worker untuk sesi WebRTC saat ini
 if "live_telemetry" not in st.session_state:
     st.session_state["live_telemetry"] = {
         "lock": Lock(),
@@ -782,7 +799,7 @@ col_stage, col_telemetry = st.columns([2.05, 1], gap="large")
 
 if mode == "Webcam Live":
     cam_w, cam_h = (640, 480) if adaptive_res else (480, 360)
-    cam_fps = 24 if adaptive_res else 20
+    cam_fps = 30 if adaptive_res else 24
     res_label = f"{cam_w}×{cam_h} Adaptif" if adaptive_res else f"{cam_w}×{cam_h} Ringan"
     mirror_label = "Mirror" if mirror_preview else "Normal"
 
@@ -814,7 +831,13 @@ if mode == "Webcam Live":
                 st.stop()
             ice_servers.append({key: turn[key] for key in required})
 
-        frame_state = {"prev_time": 0.0, "fps": 0.0, "smooth_boxes": []}
+        frame_state = {
+            "prev_time": 0.0,
+            "fps": 0.0,
+            "prev_gray": None,
+            "tracked_boxes": [],
+            "last_version": -1,
+        }
         with live_telemetry["lock"]:
             live_telemetry["mirror"] = mirror_preview
 
@@ -826,7 +849,8 @@ if mode == "Webcam Live":
 
             if was_idle:
                 live_worker.clear_boxes()
-                frame_state["smooth_boxes"] = []
+                frame_state["tracked_boxes"] = []
+                frame_state["prev_gray"] = None
 
             if do_mirror:
                 img = cv2.flip(img, 1)
@@ -843,15 +867,29 @@ if mode == "Webcam Live":
                     )
             frame_state["prev_time"] = now
 
-            # Kirim frame ke background thread tanpa menahan pipeline video
-            boxes, lat_ms = live_worker.submit_and_get(img)
-            frame_state["smooth_boxes"] = smooth_boxes(frame_state["smooth_boxes"], boxes)
+            h, w = img.shape[:2]
+            curr_gray = cv2.cvtColor(
+                cv2.resize(img, (FLOW_W, FLOW_H), interpolation=cv2.INTER_NEAREST),
+                cv2.COLOR_BGR2GRAY,
+            )
+
+            # Kirim frame ke background YOLO, lalu geser kotak dengan Optical Flow di tiap frame
+            boxes, lat_ms, version = live_worker.submit_and_get(img)
+            if version != frame_state["last_version"]:
+                frame_state["tracked_boxes"] = boxes
+                frame_state["last_version"] = version
+            elif frame_state["tracked_boxes"]:
+                frame_state["tracked_boxes"] = track_boxes_optical_flow(
+                    frame_state["prev_gray"], curr_gray, frame_state["tracked_boxes"], w, h
+                )
+            frame_state["prev_gray"] = curr_gray
+
             annotated = draw_boxes(
-                img, frame_state["smooth_boxes"], copy_frame=False, draw_fill=False
+                img, frame_state["tracked_boxes"], copy_frame=False, draw_fill=False
             )
 
             with live_telemetry["lock"]:
-                live_telemetry["boxes"] = boxes
+                live_telemetry["boxes"] = frame_state["tracked_boxes"]
                 live_telemetry["latency_ms"] = lat_ms
                 live_telemetry["fps"] = frame_state["fps"]
                 live_telemetry["last_ts"] = time.time()
@@ -878,7 +916,6 @@ if mode == "Webcam Live":
             async_processing=True,
         )
 
-        # HUD live di bawah video
         def _render_hud_bar():
             with live_telemetry["lock"]:
                 is_streaming = (time.time() - live_telemetry["last_ts"]) < 2.5
@@ -935,7 +972,7 @@ if mode == "Webcam Live":
 
     with col_telemetry:
         if hasattr(st, "fragment"):
-            @st.fragment(run_every=1.0)
+            @st.fragment(run_every=1.2)
             def render_live_telemetry():
                 with live_telemetry["lock"]:
                     active = (time.time() - live_telemetry["last_ts"]) < 2.5
