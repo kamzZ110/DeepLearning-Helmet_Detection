@@ -1,21 +1,25 @@
 import hashlib
 import json
-import threading
-import time
 from pathlib import Path
+from threading import Lock
 
 import av
 import cv2
 import numpy as np
 import streamlit as st
+import torch
 from PIL import Image, ImageOps
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 from ultralytics import YOLO
+
+# Optimasi CPU container (mencegah thread contention di Streamlit Cloud)
+torch.set_num_threads(2)
 
 # shortcut: threshold helmet masih uji webcam, kalibrasi ulang setelah tersedia foto berlabel.
 HELMET_CONFIDENCE = 0.75
 NOHELMET_CONFIDENCE = 0.35
 MAX_BOXES_DRAW = 5
+SKIP_FRAMES = 2  # Hitung tiap 2 frame agar kotak tetap sinkron & responsif
 
 # Warna format BGR: hijau untuk helmet, merah untuk nohelmet
 CLASS_COLORS = {
@@ -30,7 +34,7 @@ def load_model(path, modified_ns, expected_hash):
         actual_hash = hashlib.file_digest(checkpoint, "sha256").hexdigest()
     if actual_hash != expected_hash:
         raise ValueError("best.pt dan config.json berasal dari paket yang berbeda.")
-    return YOLO(path), threading.Lock()
+    return YOLO(path), Lock()
 
 
 st.set_page_config(page_title="Deteksi Helm", page_icon="🏍️")
@@ -106,36 +110,6 @@ def draw_boxes(image_bgr, boxes_data):
     return annotated
 
 
-class AsyncDetector:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.latest_frame = None
-        self.latest_boxes = []
-        self.running = True
-        self.worker = threading.Thread(target=self._loop, daemon=True)
-        self.worker.start()
-
-    def _loop(self):
-        while self.running:
-            frame_to_process = None
-            with self.lock:
-                if self.latest_frame is not None:
-                    frame_to_process = self.latest_frame
-                    self.latest_frame = None
-
-            if frame_to_process is not None:
-                boxes = detect_boxes(frame_to_process)
-                with self.lock:
-                    self.latest_boxes = boxes
-            else:
-                time.sleep(0.01)
-
-    def submit_and_get_boxes(self, frame_bgr):
-        with self.lock:
-            self.latest_frame = frame_bgr
-            return list(self.latest_boxes)
-
-
 mode = st.radio("Sumber gambar", ["Webcam live", "Unggah foto"], horizontal=True)
 if mode == "Webcam live":
     st.write("Klik **Start** dan izinkan akses kamera.")
@@ -151,12 +125,14 @@ if mode == "Webcam live":
             st.stop()
         ice_servers.append({key: turn[key] for key in required})
 
-    detector = AsyncDetector()
+    state = {"idx": 0, "boxes": []}
 
     def annotate_frame(frame):
         mirrored = frame.to_ndarray(format="bgr24")[:, ::-1].copy()
-        boxes = detector.submit_and_get_boxes(mirrored)
-        annotated = draw_boxes(mirrored, boxes)
+        state["idx"] += 1
+        if state["idx"] % SKIP_FRAMES == 1:
+            state["boxes"] = detect_boxes(mirrored)
+        annotated = draw_boxes(mirrored, state["boxes"])
         output = av.VideoFrame.from_ndarray(annotated, format="bgr24")
         if frame.time_base is not None:
             output.pts, output.time_base = frame.pts, frame.time_base
@@ -169,9 +145,9 @@ if mode == "Webcam live":
         media_stream_constraints={
             "audio": False,
             "video": {
-                "width": {"ideal": 640},
-                "height": {"ideal": 480},
-                "frameRate": {"ideal": 20, "max": 30},
+                "width": {"ideal": 480},
+                "height": {"ideal": 360},
+                "frameRate": {"ideal": 12, "max": 15},
             },
         },
         video_frame_callback=annotate_frame,
