@@ -463,70 +463,6 @@ def inject_custom_css():
             font-size: 11px;
             color: var(--text-muted);
         }
-
-        /* Live Detections Card */
-        .detections-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border-subtle);
-            border-radius: 14px;
-            padding: 16px;
-        }
-        .detections-title {
-            font-size: 13px;
-            font-weight: 600;
-            color: #F4F4F5;
-            margin-bottom: 12px;
-        }
-        .detection-item {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            background: rgba(39, 39, 42, 0.55);
-            border: 1px solid rgba(63, 63, 70, 0.45);
-            border-radius: 10px;
-            padding: 10px 12px;
-            margin-bottom: 8px;
-        }
-        .detection-item:last-child {
-            margin-bottom: 0;
-        }
-        .det-left {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-        .det-tag {
-            display: inline-flex;
-            align-items: center;
-            padding: 3px 9px;
-            border-radius: 6px;
-            font-size: 11px;
-            font-weight: 700;
-        }
-        .det-tag.nohelmet {
-            background: rgba(153, 27, 27, 0.65);
-            color: #FECACA;
-        }
-        .det-tag.helmet {
-            background: #27272A;
-            color: #E4E4E7;
-            border: 1px solid #3F3F46;
-        }
-        .det-sub {
-            font-size: 11px;
-            color: var(--text-secondary);
-        }
-        .det-score {
-            font-size: 14px;
-            font-weight: 700;
-        }
-        .det-score.nohelmet { color: #F87171; }
-        .det-score.helmet { color: #F4F4F5; }
-        .det-empty {
-            font-size: 12px;
-            color: var(--text-muted);
-            padding: 10px 4px 2px 4px;
-        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -674,53 +610,27 @@ def render_telemetry_html(boxes_data, latency_ms, is_active):
         else "Siap memindai"
     )
 
-    items_html = []
-    for idx, (label_name, score, *_coords) in enumerate(boxes_data, start=1):
-        tag_cls = "nohelmet" if label_name == "nohelmet" else "helmet"
-        items_html.append(
-            f"""
-            <div class="detection-item">
-                <div class="det-left">
-                    <span class="det-tag {tag_cls}">{label_name}</span>
-                    <span class="det-sub">Objek #{idx}</span>
-                </div>
-                <span class="det-score {tag_cls}">{score:.2f}</span>
-            </div>
-            """
-        )
-
-    if not items_html:
-        items_block = '<div class="det-empty">Belum ada objek terdeteksi.</div>'
-    else:
-        items_block = "".join(items_html)
-
-    return f"""
-    <div class="telemetry-alert {alert_cls}">
-        <div class="alert-header-row">
-            <span class="alert-dot {dot_cls}"></span>
-            <span class="alert-title">{alert_title}</span>
-        </div>
-        <div class="alert-subtext">{alert_sub}</div>
-    </div>
-
-    <div class="kpi-grid">
-        <div class="kpi-card">
-            <div class="kpi-label">OBJEK TERDETEKSI</div>
-            <div class="kpi-value">{total}</div>
-            <div class="kpi-sub">{helmet_count} helm · {nohelmet_count} nohelmet</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label">KEPATUHAN HELM</div>
-            <div class="kpi-value {compliance_cls}">{compliance_text}</div>
-            <div class="kpi-sub">{latency_text}</div>
-        </div>
-    </div>
-
-    <div class="detections-card">
-        <div class="detections-title">Deteksi Frame Saat Ini</div>
-        {items_block}
-    </div>
-    """
+    return (
+        f'<div class="telemetry-alert {alert_cls}">'
+        f'<div class="alert-header-row">'
+        f'<span class="alert-dot {dot_cls}"></span>'
+        f'<span class="alert-title">{alert_title}</span>'
+        f'</div>'
+        f'<div class="alert-subtext">{alert_sub}</div>'
+        f'</div>'
+        f'<div class="kpi-grid">'
+        f'<div class="kpi-card">'
+        f'<div class="kpi-label">OBJEK TERDETEKSI</div>'
+        f'<div class="kpi-value">{total}</div>'
+        f'<div class="kpi-sub">{helmet_count} helm · {nohelmet_count} nohelmet</div>'
+        f'</div>'
+        f'<div class="kpi-card">'
+        f'<div class="kpi-label">KEPATUHAN HELM</div>'
+        f'<div class="kpi-value {compliance_cls}">{compliance_text}</div>'
+        f'<div class="kpi-sub">{latency_text}</div>'
+        f'</div>'
+        f'</div>'
+    )
 
 
 def bgr_to_png_bytes(image_bgr):
